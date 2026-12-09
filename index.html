@@ -893,7 +893,7 @@
                     </svg>
                 </div>
                 <h2>Pronto para digitalizar</h2>
-                <p>Toque em <strong>+</strong> para abrir a câmera ou importe fotos da galeria. Segmentação inteligente folha por folha 100% local.</p>
+                <p>Toque em <strong>+</strong> para abrir a câmera ou importe fotos da galeria. Detecção automática das bordas externas do papel 100% local.</p>
             </div>
         </div>
 
@@ -1080,7 +1080,7 @@
         let torchOn = false;
         let detectInterval = null;
 
-        // Estado da Visão Computacional Inteligente
+        // Estado da Visão Computacional
         let smoothedQuad = null;
         let stableFrames = 0;
         let missedFrames = 0;
@@ -1110,7 +1110,7 @@
             document.getElementById('btnGalleryHome').disabled = false;
         }
 
-        // ================= MOTOR DE VISÃO COMPUTACIONAL FOLHA-POR-FOLHA =================
+        // ================= MOTOR DE VISÃO COMPUTACIONAL (BORDA EXTERNA DA FOLHA) =================
         function detectDocumentSmart(sourceCanvas) {
             if (!cvReady || !sourceCanvas || sourceCanvas.width === 0) return null;
 
@@ -1128,27 +1128,26 @@
 
             let src = cv.imread(workCanvas);
             let gray = new cv.Mat();
-            let closed = new cv.Mat();
-            let blackhat = new cv.Mat();
-            let foldBarrier = new cv.Mat();
+            let paperScoreMat = new cv.Mat(workH, workW, cv.CV_8UC1);
+            let paperClosed = new cv.Mat();
+            let paperMask = new cv.Mat();
             let edgeMap = new cv.Mat();
             let gradX = new cv.Mat();
             let gradY = new cv.Mat();
             let absX = new cv.Mat();
             let absY = new cv.Mat();
 
-            let kernelBig = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(17, 17));
-            let kernelSplit = cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(13, 13));
-            let kernelMid = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(7, 7));
+            // Kernel grande fecha 100% do texto interno ANTES do threshold (impede detectar bloco de texto)
+            let kernelEraseText = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(25, 25));
+            let kernelClean = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(11, 11));
             let kernelSmall = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(3, 3));
 
             const candidates = [];
-            let whiteBinRef = null;
 
             try {
                 cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY, 0);
 
-                // 1. Mapa de gradiente real (Sobel) para validar se as 4 arestas existem de verdade na foto
+                // 1. Gradiente Sobel para confirmar bordas físicas reais da folha
                 let blurGrad = new cv.Mat();
                 cv.GaussianBlur(gray, blurGrad, new cv.Size(5, 5), 0);
                 cv.Sobel(blurGrad, gradX, cv.CV_16S, 1, 0, 3);
@@ -1159,76 +1158,72 @@
                 cv.dilate(edgeMap, edgeMap, kernelSmall);
                 blurGrad.delete();
 
-                // 2. Barreira de Dobra / Sobreposição (BlackHat): detecta sombra da folha virada encostando na página ativa
-                cv.morphologyEx(gray, blackhat, cv.MORPH_BLACKHAT, kernelBig);
-                cv.threshold(blackhat, foldBarrier, 16, 255, cv.THRESH_BINARY);
-                cv.dilate(foldBarrier, foldBarrier, kernelSmall);
-
-                // Fecha apenas texto interno fino sem unir folhas separadas
-                cv.morphologyEx(gray, closed, cv.MORPH_CLOSE, kernelMid);
-
-                // --- PIPELINE 1: Brancura + Barreira de Dobra + Separação de Folhas Tocando ---
-                let whiteMat = new cv.Mat(workH, workW, cv.CV_8UC1);
+                // 2. Mapa de Brancura + Baixa Saturação (separa papel branco de madeira/piso/lençol)
                 const px = imgData.data;
-                const wData = whiteMat.data;
+                const pData = paperScoreMat.data;
                 for (let i = 0, p = 0; i < px.length; i += 4, p++) {
                     const r = px[i], g = px[i + 1], b = px[i + 2];
                     const maxC = r > g ? (r > b ? r : b) : (g > b ? g : b);
                     const minC = r < g ? (r < b ? r : b) : (g < b ? g : b);
                     const sat = maxC - minC;
-                    const score = maxC - sat * 1.4;
-                    wData[p] = score > 0 ? (score > 255 ? 255 : score) : 0;
+                    const val = maxC - sat * 1.45;
+                    pData[p] = val > 0 ? (val > 255 ? 255 : val) : 0;
                 }
-                let whiteBin = new cv.Mat();
-                let splitBin = new cv.Mat();
-                let coreBin = new cv.Mat();
-                cv.GaussianBlur(whiteMat, whiteMat, new cv.Size(5, 5), 0);
-                cv.threshold(whiteMat, whiteBin, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU);
-                cv.morphologyEx(whiteBin, whiteBin, cv.MORPH_CLOSE, kernelMid);
 
-                // Guarda máscara limpa do papel para validar preenchimento interno depois
-                whiteBinRef = whiteBin.clone();
+                // Apaga todo texto e linhas internas ANTES de binarizar: a folha vira um bloco sólido
+                cv.morphologyEx(paperScoreMat, paperClosed, cv.MORPH_CLOSE, kernelEraseText);
+                cv.GaussianBlur(paperClosed, paperClosed, new cv.Size(7, 7), 0);
+                cv.threshold(paperClosed, paperMask, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU);
+                cv.morphologyEx(paperMask, paperMask, cv.MORPH_OPEN, kernelClean);
+                cv.morphologyEx(paperMask, paperMask, cv.MORPH_CLOSE, kernelClean);
 
-                // Corta a ponte entre folha virada e folha ativa usando a barreira de sombra + erosão
-                cv.subtract(whiteBin, foldBarrier, splitBin);
-                collectQuadsFromBinary(splitBin, workW, workH, candidates, 1.25);
+                // --- PIPELINE 1: Contorno Externo Direto da Folha (RETR_EXTERNAL) ---
+                collectExternalQuads(paperMask, workW, workH, candidates, 1.30);
 
-                // Erosão profunda separa duas folhas que se tocam no grampeador/quina e restaura o tamanho
-                cv.erode(splitBin, coreBin, kernelSplit);
-                cv.dilate(coreBin, coreBin, kernelSplit);
-                collectQuadsFromBinary(coreBin, workW, workH, candidates, 1.30);
+                // --- PIPELINE 2: Separação de Folha Virada Encostada (Distance Transform) ---
+                // Se uma página virada estiver tocando a folha ativa, rompe a ponte estreita sem afetar o texto
+                let distMat = new cv.Mat();
+                try {
+                    cv.distanceTransform(paperMask, distMat, cv.DIST_L2, 5);
+                    const minMax = cv.minMaxLoc(distMat);
+                    const maxDist = minMax.maxVal;
 
-                whiteMat.delete(); whiteBin.delete(); splitBin.delete(); coreBin.delete();
+                    if (maxDist > 28) {
+                        const cutRadius = Math.max(12, Math.round(maxDist * 0.34));
+                        let coreMask = new cv.Mat();
+                        let restoredMask = new cv.Mat();
+                        cv.threshold(distMat, coreMask, cutRadius, 255, cv.THRESH_BINARY);
+                        coreMask.convertTo(coreMask, cv.CV_8UC1);
 
-                // --- PIPELINE 2: Limiarização Adaptativa com Corte de Vinco ---
-                let blurAdapt = new cv.Mat();
-                let adaptBin = new cv.Mat();
-                cv.GaussianBlur(closed, blurAdapt, new cv.Size(7, 7), 0);
-                let block = Math.max(31, (Math.round(Math.min(workW, workH) / 6) | 1));
+                        // Restaura o tamanho exato da folha separada
+                        const restoreSize = cutRadius * 2 + 1;
+                        let kernelRestore = cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(restoreSize, restoreSize));
+                        cv.dilate(coreMask, restoredMask, kernelRestore);
+
+                        collectExternalQuads(restoredMask, workW, workH, candidates, 1.25);
+
+                        kernelRestore.delete();
+                        coreMask.delete();
+                        restoredMask.delete();
+                    }
+                } catch (e) {
+                    // Fallback silencioso se distanceTransform falhar
+                } finally {
+                    distMat.delete();
+                }
+
+                // --- PIPELINE 3: Limiarização Adaptativa sobre Imagem com Texto Apagado ---
+                let grayClosed = new cv.Mat();
+                let adaptMask = new cv.Mat();
+                cv.morphologyEx(gray, grayClosed, cv.MORPH_CLOSE, kernelEraseText);
+                cv.GaussianBlur(grayClosed, grayClosed, new cv.Size(9, 9), 0);
+                let block = Math.max(41, (Math.round(Math.min(workW, workH) / 5) | 1));
                 if (block % 2 === 0) block++;
-                cv.adaptiveThreshold(blurAdapt, adaptBin, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY, block, -4);
-                cv.subtract(adaptBin, foldBarrier, adaptBin);
-                cv.morphologyEx(adaptBin, adaptBin, cv.MORPH_OPEN, kernelSmall);
-                collectQuadsFromBinary(adaptBin, workW, workH, candidates, 1.10);
-                blurAdapt.delete(); adaptBin.delete();
-
-                // --- PIPELINE 3: Canny Padrão ---
-                let blurCanny1 = new cv.Mat();
-                let edge1 = new cv.Mat();
-                cv.GaussianBlur(closed, blurCanny1, new cv.Size(5, 5), 0);
-                cv.Canny(blurCanny1, edge1, 45, 135);
-                cv.dilate(edge1, edge1, kernelSmall);
-                collectQuadsFromBinary(edge1, workW, workH, candidates, 1.15);
-                blurCanny1.delete(); edge1.delete();
-
-                // --- PIPELINE 4: Canny Alta Sensibilidade ---
-                let blurCanny2 = new cv.Mat();
-                let edge2 = new cv.Mat();
-                cv.GaussianBlur(closed, blurCanny2, new cv.Size(7, 7), 0);
-                cv.Canny(blurCanny2, edge2, 22, 72);
-                cv.dilate(edge2, edge2, kernelSmall);
-                collectQuadsFromBinary(edge2, workW, workH, candidates, 1.00);
-                blurCanny2.delete(); edge2.delete();
+                cv.adaptiveThreshold(grayClosed, adaptMask, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY, block, -5);
+                cv.morphologyEx(adaptMask, adaptMask, cv.MORPH_OPEN, kernelClean);
+                collectExternalQuads(adaptMask, workW, workH, candidates, 1.05);
+                grayClosed.delete();
+                adaptMask.delete();
 
                 if (candidates.length === 0) return null;
 
@@ -1236,10 +1231,9 @@
                 let bestScore = -Infinity;
 
                 for (const cand of candidates) {
-                    const score = evaluateQuadCandidate(
+                    const score = evaluateOuterPaperQuad(
                         cand.quad,
-                        imgData,
-                        whiteBinRef,
+                        paperMask,
                         edgeMap,
                         workW,
                         workH,
@@ -1251,35 +1245,34 @@
                     }
                 }
 
-                return bestScore > 0.30 ? bestQuad : null;
+                return bestScore > 0.35 ? bestQuad : null;
 
             } finally {
-                if (whiteBinRef) whiteBinRef.delete();
                 src.delete();
                 gray.delete();
-                closed.delete();
-                blackhat.delete();
-                foldBarrier.delete();
+                paperScoreMat.delete();
+                paperClosed.delete();
+                paperMask.delete();
                 edgeMap.delete();
                 gradX.delete();
                 gradY.delete();
                 absX.delete();
                 absY.delete();
-                kernelBig.delete();
-                kernelSplit.delete();
-                kernelMid.delete();
+                kernelEraseText.delete();
+                kernelClean.delete();
                 kernelSmall.delete();
             }
         }
 
-        function collectQuadsFromBinary(binaryMat, w, h, outList, weight) {
+        function collectExternalQuads(binaryMat, w, h, outList, weight) {
             let contours = new cv.MatVector();
             let hierarchy = new cv.Mat();
-            cv.findContours(binaryMat, contours, hierarchy, cv.RETR_LIST, cv.CHAIN_APPROX_SIMPLE);
+            // RETR_EXTERNAL garante que APENAS a borda externa da folha seja considerada (nunca texto interno)
+            cv.findContours(binaryMat, contours, hierarchy, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
 
             const totalArea = w * h;
-            const minArea = totalArea * 0.11;
-            const maxArea = totalArea * 0.94;
+            const minArea = totalArea * 0.12;
+            const maxArea = totalArea * 0.95;
 
             for (let i = 0; i < contours.size(); i++) {
                 let cnt = contours.get(i);
@@ -1289,20 +1282,20 @@
                     continue;
                 }
 
-                // Testa primeiro o contorno direto (preserva recorte exato se já for retangular)
-                const directQuad = approxToQuad(cnt, w, h);
+                // 1. Contorno externo direto
+                const directQuad = approxContourToQuad(cnt, w, h);
                 if (directQuad) {
-                    outList.push({ quad: directQuad, weight: weight * 1.08 });
+                    outList.push({ quad: directQuad, weight: weight * 1.05 });
                 }
 
-                // Testa Convex Hull apenas se a solidez do contorno for alta (evita unir 2 folhas em L)
+                // 2. Convex Hull (corrige ponta dobrada ou leve desalinhamento de folhas empilhadas)
                 let hull = new cv.Mat();
                 cv.convexHull(cnt, hull, false, true);
                 const hullArea = cv.contourArea(hull);
                 const solidity = hullArea > 0 ? area / hullArea : 0;
 
-                if (solidity > 0.86 && hullArea >= minArea && hullArea <= maxArea) {
-                    const hullQuad = approxToQuad(hull, w, h);
+                if (solidity > 0.84 && hullArea >= minArea && hullArea <= maxArea) {
+                    const hullQuad = approxContourToQuad(hull, w, h);
                     if (hullQuad) {
                         outList.push({ quad: hullQuad, weight });
                     }
@@ -1316,11 +1309,11 @@
             hierarchy.delete();
         }
 
-        function approxToQuad(contourMat, w, h) {
+        function approxContourToQuad(contourMat, w, h) {
             const peri = cv.arcLength(contourMat, true);
             let foundPts = null;
 
-            for (const epsFactor of [0.02, 0.03, 0.045, 0.06, 0.08]) {
+            for (const epsFactor of [0.02, 0.032, 0.048, 0.065, 0.085]) {
                 let approx = new cv.Mat();
                 cv.approxPolyDP(contourMat, approx, epsFactor * peri, true);
 
@@ -1402,37 +1395,38 @@
                 const len1 = Math.hypot(v1x, v1y);
                 const len2 = Math.hypot(v2x, v2y);
 
-                if (len1 < 0.14 || len2 < 0.14) return false;
+                if (len1 < 0.15 || len2 < 0.15) return false;
 
                 const cosAngle = (v1x * v2x + v1y * v2y) / (len1 * len2);
                 const angleDeg = Math.acos(Math.max(-1, Math.min(1, cosAngle))) * (180 / Math.PI);
-                if (angleDeg < 52 || angleDeg > 132) return false;
+                if (angleDeg < 54 || angleDeg > 130) return false;
             }
             return true;
         }
 
-        function evaluateQuadCandidate(q, imgData, whiteMask, edgeMap, w, h, pipelineWeight) {
+        function evaluateOuterPaperQuad(q, paperMask, edgeMap, w, h, pipelineWeight) {
             const area = 0.5 * Math.abs(
                 q[0].x * q[1].y - q[1].x * q[0].y +
                 q[1].x * q[2].y - q[2].x * q[1].y +
                 q[2].x * q[3].y - q[3].x * q[2].y +
                 q[3].x * q[0].y - q[0].x * q[3].y
             );
-            if (area < 0.11 || area > 0.92) return -1;
+            if (area < 0.12 || area > 0.94) return -1;
 
-            // 1. Verifica se algum canto está colado na borda externa da câmera (típico da folha virada cortada)
+            // Descarta folha cortada nas bordas da câmera
             let clippedCorners = 0;
             q.forEach(p => {
-                if (p.x <= 0.015 || p.x >= 0.985 || p.y <= 0.015 || p.y >= 0.985) clippedCorners++;
+                if (p.x <= 0.012 || p.x >= 0.988 || p.y <= 0.012 || p.y >= 0.988) clippedCorners++;
             });
             if (clippedCorners >= 2) return -1;
 
-            // 2. Validação de Preenchimento Interno de Papel (elimina quadriláteros que englobam mesa vazia)
-            const wData = whiteMask.data;
-            let whiteHits = 0;
-            let gridTotal = 0;
-            for (let u = 0.14; u <= 0.86; u += 0.12) {
-                for (let v = 0.14; v <= 0.86; v += 0.12) {
+            const pData = paperMask.data;
+
+            // 1. Preenchimento interno: pelo menos 85% da área interna deve ser papel
+            let insidePaperHits = 0;
+            let insideTotal = 0;
+            for (let u = 0.12; u <= 0.88; u += 0.12) {
+                for (let v = 0.12; v <= 0.88; v += 0.12) {
                     const topX = q[0].x + (q[1].x - q[0].x) * u;
                     const topY = q[0].y + (q[1].y - q[0].y) * u;
                     const botX = q[3].x + (q[2].x - q[3].x) * u;
@@ -1441,32 +1435,55 @@
                     const pxX = Math.round((topX + (botX - topX) * v) * (w - 1));
                     const pxY = Math.round((topY + (botY - topY) * v) * (h - 1));
                     if (pxX >= 0 && pxX < w && pxY >= 0 && pxY < h) {
-                        gridTotal++;
-                        if (wData[pxY * w + pxX] > 128) whiteHits++;
+                        insideTotal++;
+                        if (pData[pxY * w + pxX] > 128) insidePaperHits++;
                     }
                 }
             }
-            const paperFillRatio = gridTotal > 0 ? whiteHits / gridTotal : 0;
-            if (paperFillRatio < 0.86) return -1;
+            const insidePaperRatio = insideTotal > 0 ? insidePaperHits / insideTotal : 0;
+            if (insidePaperRatio < 0.85) return -1;
 
-            // 3. Validação de Borda Real nos 4 Lados (cada aresta precisa ter gradiente real na imagem)
-            const eData = edgeMap.data;
-            let minSideSupport = 1.0;
-            let avgSideSupport = 0;
+            // 2. Regra de Fundo Externo: o lado de FORA das 4 bordas precisa ser mesa/piso (não margem branca!)
+            const cx = (q[0].x + q[1].x + q[2].x + q[3].x) * 0.25;
+            const cy = (q[0].y + q[1].y + q[2].y + q[3].y) * 0.25;
+
+            let outsideBgHits = 0;
+            let outsideTotal = 0;
 
             for (let e = 0; e < 4; e++) {
-                const a = q[e];
-                const b = q[(e + 1) % 4];
+                const a = q[e], b = q[(e + 1) % 4];
+                for (const t of [0.2, 0.35, 0.5, 0.65, 0.8]) {
+                    const mx = a.x + (b.x - a.x) * t;
+                    const my = a.y + (b.y - a.y) * t;
+                    // Ponto 7% para fora da borda
+                    const outX = Math.round((mx + (mx - cx) * 0.14) * (w - 1));
+                    const outY = Math.round((my + (my - cy) * 0.14) * (h - 1));
+                    if (outX >= 0 && outX < w && outY >= 0 && outY < h) {
+                        outsideTotal++;
+                        if (pData[outY * w + outX] === 0) outsideBgHits++;
+                    }
+                }
+            }
+            const outsideBgRatio = outsideTotal > 0 ? outsideBgHits / outsideTotal : 0;
+            // Se estiver cercado por papel branco (como um bloco de texto), rejeita imediatamente!
+            if (outsideBgRatio < 0.60) return -1;
+
+            // 3. Suporte de borda real (gradiente físico)
+            const eData = edgeMap.data;
+            let avgSideSupport = 0;
+            let minSideSupport = 1.0;
+
+            for (let e = 0; e < 4; e++) {
+                const a = q[e], b = q[(e + 1) % 4];
                 let sideHits = 0;
                 const steps = 12;
                 for (let s = 1; s < steps; s++) {
                     const t = s / steps;
                     const sx = Math.round((a.x + (b.x - a.x) * t) * (w - 1));
                     const sy = Math.round((a.y + (b.y - a.y) * t) * (h - 1));
-                    // Checa janela 3x3 ao redor do ponto da borda
                     let localMax = 0;
-                    for (let dy = -1; dy <= 1; dy++) {
-                        for (let dx = -1; dx <= 1; dx++) {
+                    for (let dy = -2; dy <= 2; dy++) {
+                        for (let dx = -2; dx <= 2; dx++) {
                             const nx = sx + dx, ny = sy + dy;
                             if (nx >= 0 && nx < w && ny >= 0 && ny < h) {
                                 const val = eData[ny * w + nx];
@@ -1474,16 +1491,14 @@
                             }
                         }
                     }
-                    if (localMax > 24) sideHits++;
+                    if (localMax > 20) sideHits++;
                 }
                 const support = sideHits / (steps - 1);
                 if (support < minSideSupport) minSideSupport = support;
                 avgSideSupport += support;
             }
             avgSideSupport /= 4;
-
-            // Se alguma aresta for uma linha imaginária cortando o vazio da mesa, rejeita
-            if (minSideSupport < 0.35) return -1;
+            if (minSideSupport < 0.30) return -1;
 
             // 4. Ortogonalidade (ângulos próximos de 90°)
             let anglePenalty = 0;
@@ -1497,43 +1512,17 @@
             }
             const orthoScore = Math.max(0, 1 - anglePenalty / 120);
 
-            // 5. Foco na folha central (ignora folha virada jogada no canto da tela)
-            const cx = (q[0].x + q[1].x + q[2].x + q[3].x) * 0.25;
-            const cy = (q[0].y + q[1].y + q[2].y + q[3].y) * 0.25;
+            // 5. Centralidade na tela
             const centerDist = Math.hypot(cx - 0.5, cy - 0.5);
-            const centerScore = Math.max(0, 1 - centerDist * 1.6);
-
-            // 6. Contraste interno vs externo
-            let insideLum = 0, outsideLum = 0, insideSamples = 0, outsideSamples = 0;
-            const px = imgData.data;
-            const sampleLum = (nx, ny) => {
-                const ix = Math.round(nx * (w - 1));
-                const iy = Math.round(ny * (h - 1));
-                if (ix < 0 || ix >= w || iy < 0 || iy >= h) return null;
-                const idx = (iy * w + ix) * 4;
-                return (px[idx] * 0.299 + px[idx + 1] * 0.587 + px[idx + 2] * 0.114) / 255;
-            };
-
-            for (let e = 0; e < 4; e++) {
-                const a = q[e], b = q[(e + 1) % 4];
-                for (const t of [0.25, 0.5, 0.75]) {
-                    const mx = a.x + (b.x - a.x) * t;
-                    const my = a.y + (b.y - a.y) * t;
-                    const lIn = sampleLum(mx + (cx - mx) * 0.12, my + (cy - my) * 0.12);
-                    const lOut = sampleLum(mx - (cx - mx) * 0.12, my - (cy - my) * 0.12);
-                    if (lIn !== null) { insideLum += lIn; insideSamples++; }
-                    if (lOut !== null) { outsideLum += lOut; outsideSamples++; }
-                }
-            }
-            const contrastBoost = Math.max(0, (insideSamples ? insideLum / insideSamples : 0.5) - (outsideSamples ? outsideLum / outsideSamples : 0.5));
+            const centerScore = Math.max(0, 1 - centerDist * 1.5);
 
             return (
-                area * 1.15 +
-                orthoScore * 1.05 +
-                paperFillRatio * 0.90 +
-                avgSideSupport * 0.85 +
-                centerScore * 0.80 +
-                contrastBoost * 1.10 -
+                area * 1.35 +
+                outsideBgRatio * 1.30 +
+                insidePaperRatio * 1.00 +
+                orthoScore * 1.00 +
+                avgSideSupport * 0.75 +
+                centerScore * 0.75 -
                 clippedCorners * 0.45
             ) * pipelineWeight;
         }
@@ -1602,6 +1591,7 @@
                         quad: detected,
                         croppedCanvas: cropped,
                         ...urls,
+                        rotation: 0,
                         activeMode: 'doc',
                         width: cropped.width,
                         height: cropped.height
@@ -1656,10 +1646,18 @@
                     video: {
                         facingMode: { ideal: 'environment' },
                         width: { ideal: 3840 },
-                        height: { ideal: 2160 },
-                        advanced: [{ focusMode: 'continuous' }]
+                        height: { ideal: 2160 }
                     }
                 });
+
+                const track = stream.getVideoTracks()[0];
+                if (track && track.getCapabilities && track.applyConstraints) {
+                    const caps = track.getCapabilities();
+                    if (caps.focusMode && caps.focusMode.includes('continuous')) {
+                        track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(() => {});
+                    }
+                }
+
                 video.srcObject = stream;
                 await video.play();
                 startLiveEdgeDetection();
@@ -1731,7 +1729,7 @@
                 if (rawQuad) {
                     missedFrames = 0;
                     if (smoothedQuad && quadDistance(smoothedQuad, rawQuad) < 0.08) {
-                        smoothedQuad = blendQuads(smoothedQuad, rawQuad, 0.35);
+                        smoothedQuad = blendQuads(smoothedQuad, rawQuad, 0.38);
                         stableFrames++;
                     } else {
                         smoothedQuad = rawQuad;
@@ -2055,6 +2053,22 @@
             }
         }
 
+        function rotateCanvas90(sourceCanvas, times) {
+            let current = sourceCanvas;
+            const steps = ((times % 4) + 4) % 4;
+            for (let i = 0; i < steps; i++) {
+                const rot = document.createElement('canvas');
+                rot.width = current.height;
+                rot.height = current.width;
+                const ctx = rot.getContext('2d');
+                ctx.translate(rot.width / 2, rot.height / 2);
+                ctx.rotate(Math.PI / 2);
+                ctx.drawImage(current, -current.width / 2, -current.height / 2);
+                current = rot;
+            }
+            return current;
+        }
+
         function confirmCrop() {
             const modal = document.getElementById('loadingModal');
             document.getElementById('loadingText').innerText = 'Processando recorte HD...';
@@ -2063,7 +2077,11 @@
             setTimeout(() => {
                 try {
                     const ordered = orderQuadPoints([...cropQuad]);
-                    const croppedCanvas = warpPerspectiveFromQuad(pendingRawCanvas, ordered);
+                    const savedRotation = editingExistingIndex >= 0 ? (pages[editingExistingIndex].rotation || 0) : 0;
+                    let croppedCanvas = warpPerspectiveFromQuad(pendingRawCanvas, ordered);
+                    if (savedRotation > 0) {
+                        croppedCanvas = rotateCanvas90(croppedCanvas, savedRotation / 90);
+                    }
                     const urls = buildFilterUrls(croppedCanvas);
 
                     const pageObj = {
@@ -2072,6 +2090,7 @@
                         quad: ordered,
                         croppedCanvas,
                         ...urls,
+                        rotation: savedRotation,
                         activeMode: editingExistingIndex >= 0 ? pages[editingExistingIndex].activeMode : 'doc',
                         width: croppedCanvas.width,
                         height: croppedCanvas.height
@@ -2127,11 +2146,18 @@
                 0, 0, targetW, 0, targetW, targetH, 0, targetH
             ]);
 
-            let M = cv.getPerspectiveTransform(srcTri, dstTri);
-            cv.warpPerspective(src, warped, M, new cv.Size(targetW, targetH), cv.INTER_CUBIC);
-            cv.imshow(outCanvas, warped);
-
-            src.delete(); warped.delete(); srcTri.delete(); dstTri.delete(); M.delete();
+            let M = null;
+            try {
+                M = cv.getPerspectiveTransform(srcTri, dstTri);
+                cv.warpPerspective(src, warped, M, new cv.Size(targetW, targetH), cv.INTER_CUBIC);
+                cv.imshow(outCanvas, warped);
+            } finally {
+                src.delete();
+                warped.delete();
+                srcTri.delete();
+                dstTri.delete();
+                if (M) M.delete();
+            }
             return outCanvas;
         }
 
@@ -2280,17 +2306,10 @@
             const page = pages[currentReviewIndex];
             if (!page) return;
 
-            const rotCanvas = document.createElement('canvas');
-            rotCanvas.width = page.croppedCanvas.height;
-            rotCanvas.height = page.croppedCanvas.width;
-            const rCtx = rotCanvas.getContext('2d');
-
-            rCtx.translate(rotCanvas.width / 2, rotCanvas.height / 2);
-            rCtx.rotate(Math.PI / 2);
-            rCtx.drawImage(page.croppedCanvas, -page.croppedCanvas.width / 2, -page.croppedCanvas.height / 2);
-
+            const rotCanvas = rotateCanvas90(page.croppedCanvas, 1);
             const urls = buildFilterUrls(rotCanvas);
             page.croppedCanvas = rotCanvas;
+            page.rotation = ((page.rotation || 0) + 90) % 360;
             page.width = rotCanvas.width;
             page.height = rotCanvas.height;
             page.docUrl = urls.docUrl;
@@ -2350,21 +2369,26 @@
             setTimeout(async () => {
                 try {
                     const { jsPDF } = window.jspdf;
+                    const firstLandscape = pages[0].width > pages[0].height;
                     const pdf = new jsPDF({
-                        orientation: 'p',
+                        orientation: firstLandscape ? 'l' : 'p',
                         unit: 'mm',
                         format: 'a4',
                         compress: true
                     });
 
-                    const a4Width = 210;
-                    const a4Height = 297;
                     const margin = 6;
-                    const maxW = a4Width - margin * 2;
-                    const maxH = a4Height - margin * 2;
 
                     pages.forEach((page, index) => {
-                        if (index > 0) pdf.addPage();
+                        const isLandscape = page.width > page.height;
+                        if (index > 0) {
+                            pdf.addPage('a4', isLandscape ? 'l' : 'p');
+                        }
+
+                        const pageW = isLandscape ? 297 : 210;
+                        const pageH = isLandscape ? 210 : 297;
+                        const maxW = pageW - margin * 2;
+                        const maxH = pageH - margin * 2;
 
                         const imgRatio = page.width / page.height;
                         const boxRatio = maxW / maxH;
@@ -2378,8 +2402,8 @@
                             renderW = maxH * imgRatio;
                         }
 
-                        const offsetX = (a4Width - renderW) / 2;
-                        const offsetY = (a4Height - renderH) / 2;
+                        const offsetX = (pageW - renderW) / 2;
+                        const offsetY = (pageH - renderH) / 2;
 
                         pdf.addImage(
                             getActivePageUrl(page),
